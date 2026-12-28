@@ -6,8 +6,10 @@ interface
 
 uses
   Classes, SysUtils, Forms, Controls, Graphics, Dialogs, StdCtrls, ExtCtrls,
-  ComCtrls, LCLType, LCLIntf, Types, Process, IniFiles, Menus, BaseUnix
-  {$IFDEF LCLGTK2}, gtk2, gdk2{$ENDIF};
+  ComCtrls, LCLType, LCLIntf, Types, Process, IniFiles, Menus, BaseUnix,
+  FPimage, IntfGraphics, GraphType
+  {$IFDEF LCLGTK2}, gtk2, gdk2, gdk2pixbuf, glib2{$ENDIF};
+
 
 type
   { Tipos y estructuras principales }
@@ -275,11 +277,774 @@ implementation
 
 { Utilidades generales y dibujo gráfico }
 
-function GetConfigDir: string;
+type
+  TStrArr = array of string;
+  TIconDirType = (idtThreshold, idtFixed, idtScaled);
+
+  TIconSubDir = record
+    RelPath: string;
+    Size: Integer;
+    Scale: Integer;
+    DirType: TIconDirType;
+    MinSize: Integer;
+    MaxSize: Integer;
+    Threshold: Integer;
+    IsApps: Boolean;
+    IsSymbolic: Boolean;
+    FullDirs: TStrArr;
+  end;
+
+  TThemeInfo = record
+    Name: string;
+    Loaded: Boolean;
+    Inherits: TStrArr;
+    SubDirs: array of TIconSubDir;
+  end;
+
+var
+  GIconSystemReady: Boolean = False;
+  GIconBaseDirs: TStrArr;
+  GPixmapDirs: TStrArr;
+  GPriorityThemes: TStrArr;
+  GAllInstalledThemes: TStrArr;
+  GThemes: array of TThemeInfo;
+  GActiveThemeKey: string = 'system';
+  GIconPathCache: TStringList = nil;
+  GSeenDesktopIds: TStringList = nil;
+  GLocaleReady: Boolean = False;
+  GUserLocaleFull: string = '';
+  GUserLocaleLang: string = '';
+
+function IsRegularOrLinkFile(const P: string): Boolean;
 begin
-  Result := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME')) + '.config/scralia/';
+  Result := FileExists(P) and (not DirectoryExists(P));
+end;
+
+function GetConfigDir: string;
+var
+  CfgHome: string;
+begin
+  CfgHome := Trim(GetEnvironmentVariable('XDG_CONFIG_HOME'));
+  if (CfgHome <> '') and (CfgHome[1] = '/') then
+    Result := IncludeTrailingPathDelimiter(CfgHome) + 'scralia/'
+  else
+    Result := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME')) + '.config/scralia/';
   ForceDirectories(Result);
 end;
+
+function GetPidFilePath: string;
+var
+  RuntimeDir, UserTag: string;
+begin
+  UserTag := Trim(GetEnvironmentVariable('USER'));
+  if UserTag = '' then
+    UserTag := IntToStr(fpGetuid);
+
+  RuntimeDir := Trim(GetEnvironmentVariable('XDG_RUNTIME_DIR'));
+  if (RuntimeDir <> '') and (RuntimeDir[1] = '/') and DirectoryExists(RuntimeDir) then
+    Result := IncludeTrailingPathDelimiter(RuntimeDir) + 'scralia_' + UserTag + '.pid'
+  else
+    Result := '/tmp/scralia_' + UserTag + '.pid';
+end;
+
+function MakeCacheFileName(const Name: string): string;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 1 to Length(Name) do
+    if Name[I] in ['a'..'z', 'A'..'Z', '0'..'9', '-', '_', '.'] then
+      Result := Result + Name[I]
+    else
+      Result := Result + '_';
+end;
+
+function StripKnownIconExt(const Name: string): string;
+var
+  LowName, Ext: string;
+begin
+  LowName := LowerCase(Name);
+  if (Length(LowName) > 7) and (Copy(LowName, Length(LowName) - 6, 7) = '.svg.gz') then
+  begin
+    Result := Copy(Name, 1, Length(Name) - 7);
+    Exit;
+  end;
+  Ext := ExtractFileExt(LowName);
+  if (Ext = '.png') or (Ext = '.xpm') or (Ext = '.svg') or (Ext = '.svgz') or (Ext = '.ico') then
+    Result := Copy(Name, 1, Length(Name) - Length(Ext))
+  else
+    Result := Name;
+end;
+
+procedure AddUniqueStr(var Arr: TStrArr; const S: string);
+var
+  I: Integer;
+begin
+  if S = '' then Exit;
+  for I := 0 to High(Arr) do
+    if Arr[I] = S then Exit;
+  SetLength(Arr, Length(Arr) + 1);
+  Arr[High(Arr)] := S;
+end;
+
+procedure AddUniqueExistingDir(var Arr: TStrArr; const Dir: string);
+var
+  CleanDir: string;
+begin
+  if Dir = '' then Exit;
+  CleanDir := IncludeTrailingPathDelimiter(Dir);
+  if DirectoryExists(CleanDir) then
+    AddUniqueStr(Arr, CleanDir);
+end;
+
+function SplitDelimited(const S: string; Delim: Char): TStrArr;
+var
+  I, StartPos: Integer;
+  Token: string;
+begin
+  SetLength(Result, 0);
+  StartPos := 1;
+  for I := 1 to Length(S) + 1 do
+    if (I > Length(S)) or (S[I] = Delim) then
+    begin
+      Token := Trim(Copy(S, StartPos, I - StartPos));
+      if Token <> '' then
+      begin
+        SetLength(Result, Length(Result) + 1);
+        Result[High(Result)] := Token;
+      end;
+      StartPos := I + 1;
+    end;
+end;
+
+function GetXdgDataDirs: TStrArr;
+var
+  HomeDir, DataHome, DataDirs: string;
+  Parts: TStrArr;
+  I: Integer;
+begin
+  SetLength(Result, 0);
+  HomeDir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
+
+  DataHome := Trim(GetEnvironmentVariable('XDG_DATA_HOME'));
+  if (DataHome <> '') and (DataHome[1] = '/') then
+    AddUniqueStr(Result, IncludeTrailingPathDelimiter(DataHome))
+  else if HomeDir <> '/' then
+    AddUniqueStr(Result, HomeDir + '.local/share/');
+
+  DataDirs := GetEnvironmentVariable('XDG_DATA_DIRS');
+  if Trim(DataDirs) = '' then
+    DataDirs := '/usr/local/share:/usr/share';
+
+  Parts := SplitDelimited(DataDirs, ':');
+  for I := 0 to High(Parts) do
+    if Parts[I][1] = '/' then
+      AddUniqueStr(Result, IncludeTrailingPathDelimiter(Parts[I]));
+
+  // Respaldos estándar (por si un WM minimalista no exporta XDG_DATA_DIRS completo)
+  AddUniqueStr(Result, '/usr/local/share/');
+  AddUniqueStr(Result, '/usr/share/');
+  if HomeDir <> '/' then
+    AddUniqueStr(Result, HomeDir + '.local/share/flatpak/exports/share/');
+  AddUniqueStr(Result, '/var/lib/flatpak/exports/share/');
+end;
+
+function GetDesktopAppDirs: TStrArr;
+var
+  DataDirs: TStrArr;
+  I: Integer;
+begin
+  SetLength(Result, 0);
+  DataDirs := GetXdgDataDirs;
+  for I := 0 to High(DataDirs) do
+    AddUniqueExistingDir(Result, DataDirs[I] + 'applications/');
+  AddUniqueExistingDir(Result, '/var/lib/snapd/desktop/applications/');
+end;
+
+procedure InitUserLocale;
+var
+  Raw: string;
+  P: Integer;
+begin
+  if GLocaleReady then Exit;
+  GLocaleReady := True;
+
+  Raw := Trim(GetEnvironmentVariable('LC_ALL'));
+  if Raw = '' then Raw := Trim(GetEnvironmentVariable('LC_MESSAGES'));
+  if Raw = '' then Raw := Trim(GetEnvironmentVariable('LANG'));
+
+  P := Pos('.', Raw);
+  if P > 0 then Raw := Copy(Raw, 1, P - 1);
+  P := Pos('@', Raw);
+  if P > 0 then Raw := Copy(Raw, 1, P - 1);
+
+  if (Raw = '') or (UpperCase(Raw) = 'C') or (UpperCase(Raw) = 'POSIX') then
+  begin
+    GUserLocaleFull := '';
+    GUserLocaleLang := '';
+    Exit;
+  end;
+
+  GUserLocaleFull := Raw;
+  P := Pos('_', Raw);
+  if P > 1 then
+    GUserLocaleLang := Copy(Raw, 1, P - 1)
+  else
+    GUserLocaleLang := Raw;
+end;
+
+function StripQuotes(const S: string): string;
+begin
+  Result := Trim(S);
+  if (Length(Result) >= 2) and
+     (((Result[1] = '"') and (Result[Length(Result)] = '"')) or
+      ((Result[1] = '''') and (Result[Length(Result)] = ''''))) then
+    Result := Trim(Copy(Result, 2, Length(Result) - 2));
+end;
+
+procedure ReadIniIconTheme(const FilePath, Section, Key: string);
+var
+  Ini: TMemIniFile;
+  Val: string;
+begin
+  if not IsRegularOrLinkFile(FilePath) then Exit;
+  try
+    Ini := TMemIniFile.Create(FilePath);
+    try
+      Val := StripQuotes(Ini.ReadString(Section, Key, ''));
+      if Val <> '' then AddUniqueStr(GPriorityThemes, Val);
+    finally
+      Ini.Free;
+    end;
+  except
+  end;
+end;
+
+procedure ParseGtkRc2IconTheme(const FilePath: string);
+var
+  SL: TStringList;
+  I, EqPos: Integer;
+  Line, Val: string;
+begin
+  if not IsRegularOrLinkFile(FilePath) then Exit;
+  SL := TStringList.Create;
+  try
+    try
+      SL.LoadFromFile(FilePath);
+    except
+      Exit;
+    end;
+    for I := 0 to SL.Count - 1 do
+    begin
+      Line := Trim(SL[I]);
+      if (Line = '') or (Line[1] = '#') then Continue;
+      if Pos('gtk-icon-theme-name', LowerCase(Line)) = 1 then
+      begin
+        EqPos := Pos('=', Line);
+        if EqPos > 0 then
+        begin
+          Val := StripQuotes(Copy(Line, EqPos + 1, MaxInt));
+          if Val <> '' then AddUniqueStr(GPriorityThemes, Val);
+        end;
+      end;
+    end;
+  finally
+    SL.Free;
+  end;
+end;
+
+procedure ParseXfceIconTheme(const FilePath: string);
+var
+  SL: TStringList;
+  I, P, Q: Integer;
+  Line, Val: string;
+begin
+  if not IsRegularOrLinkFile(FilePath) then Exit;
+  SL := TStringList.Create;
+  try
+    try
+      SL.LoadFromFile(FilePath);
+    except
+      Exit;
+    end;
+    for I := 0 to SL.Count - 1 do
+    begin
+      Line := SL[I];
+      if Pos('name="IconThemeName"', Line) > 0 then
+      begin
+        P := Pos('value="', Line);
+        if P > 0 then
+        begin
+          Inc(P, 7);
+          Q := Pos('"', Copy(Line, P, MaxInt));
+          if Q > 1 then
+          begin
+            Val := Trim(Copy(Line, P, Q - 1));
+            if Val <> '' then AddUniqueStr(GPriorityThemes, Val);
+          end;
+        end;
+      end;
+    end;
+  finally
+    SL.Free;
+  end;
+end;
+
+procedure InitIconSystem;
+const
+  PreferredCommon: array[0..12] of string = (
+    'Adwaita', 'gnome', 'Yaru', 'Mint-Y', 'Mint-L', 'Mint-X',
+    'Papirus', 'breeze', 'elementary-xfce', 'Numix', 'Numix-Circle',
+    'Tango', 'Oxygen'
+  );
+var
+  DataDirs, Discovered: TStrArr;
+  HomeDir, CfgBase: string;
+  I, J: Integer;
+  SR: TSearchRec;
+  HasHighContrast: Boolean;
+begin
+  if GIconSystemReady then Exit;
+  GIconSystemReady := True;
+
+   if GIconPathCache = nil then
+  begin
+    GIconPathCache := TStringList.Create;
+    GIconPathCache.CaseSensitive := True;
+  end;
+
+
+  HomeDir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
+  CfgBase := Trim(GetEnvironmentVariable('XDG_CONFIG_HOME'));
+  if (CfgBase <> '') and (CfgBase[1] = '/') then
+    CfgBase := IncludeTrailingPathDelimiter(CfgBase)
+  else
+    CfgBase := HomeDir + '.config/';
+
+  // 1) Rutas base de temas y pixmaps según especificación XDG
+  SetLength(GIconBaseDirs, 0);
+  SetLength(GPixmapDirs, 0);
+  DataDirs := GetXdgDataDirs;
+
+  // Primer dir de datos del usuario ($XDG_DATA_HOME/icons), luego ~/.icons (legacy)
+  if Length(DataDirs) > 0 then
+    AddUniqueExistingDir(GIconBaseDirs, DataDirs[0] + 'icons/');
+  if HomeDir <> '/' then
+    AddUniqueExistingDir(GIconBaseDirs, HomeDir + '.icons/');
+  for I := 1 to High(DataDirs) do
+    AddUniqueExistingDir(GIconBaseDirs, DataDirs[I] + 'icons/');
+
+  for I := 0 to High(DataDirs) do
+    AddUniqueExistingDir(GPixmapDirs, DataDirs[I] + 'pixmaps/');
+
+  // 2) Detección del tema activo sin ejecutar programas externos
+  SetLength(GPriorityThemes, 0);
+  ReadIniIconTheme(CfgBase + 'gtk-3.0/settings.ini', 'Settings', 'gtk-icon-theme-name');
+  ReadIniIconTheme(CfgBase + 'gtk-4.0/settings.ini', 'Settings', 'gtk-icon-theme-name');
+  ParseGtkRc2IconTheme(HomeDir + '.gtkrc-2.0.mine');
+  ParseGtkRc2IconTheme(HomeDir + '.gtkrc-2.0');
+  ReadIniIconTheme(CfgBase + 'kdeglobals', 'Icons', 'Theme');
+  ParseXfceIconTheme(CfgBase + 'xfce4/xfconf/xfce-perchannel-xml/xsettings.xml');
+
+  if Length(GPriorityThemes) > 0 then
+    GActiveThemeKey := MakeCacheFileName(GPriorityThemes[0])
+  else
+    GActiveThemeKey := 'system';
+  if GActiveThemeKey = '' then GActiveThemeKey := 'system';
+
+  AddUniqueStr(GPriorityThemes, 'default');
+  AddUniqueStr(GPriorityThemes, 'hicolor');
+
+  // 3) Lista de todos los temas instalados con index.theme (para respaldo total)
+  SetLength(Discovered, 0);
+  for I := 0 to High(GIconBaseDirs) do
+    if FindFirst(GIconBaseDirs[I] + '*', faDirectory, SR) = 0 then
+    try
+      repeat
+        if (SR.Name = '.') or (SR.Name = '..') then Continue;
+        if ((SR.Attr and faDirectory) <> 0) and
+           IsRegularOrLinkFile(GIconBaseDirs[I] + SR.Name + '/index.theme') then
+          AddUniqueStr(Discovered, SR.Name);
+      until FindNext(SR) <> 0;
+    finally
+      FindClose(SR);
+    end;
+
+  SetLength(GAllInstalledThemes, 0);
+  HasHighContrast := False;
+  for I := 0 to High(PreferredCommon) do
+    for J := 0 to High(Discovered) do
+      if Discovered[J] = PreferredCommon[I] then
+        AddUniqueStr(GAllInstalledThemes, Discovered[J]);
+
+  for I := 0 to High(Discovered) do
+  begin
+    if (Discovered[I] = 'hicolor') or (Discovered[I] = 'default') then Continue;
+    if LowerCase(Discovered[I]) = 'highcontrast' then
+    begin
+      HasHighContrast := True;
+      Continue;
+    end;
+    AddUniqueStr(GAllInstalledThemes, Discovered[I]);
+  end;
+
+  if HasHighContrast then
+    AddUniqueStr(GAllInstalledThemes, 'HighContrast');
+end;
+
+function LoadThemeInfo(const ThemeName: string): Integer;
+var
+  I, B, N, SubCnt: Integer;
+  IndexPath, DirsRaw, ScaledRaw, Combined, InhRaw, RelPath, TypeStr, Ctx, FullSub: string;
+  Ini: TMemIniFile;
+  Parts: TStrArr;
+  SeenDirs: TStringList;
+  Sub: TIconSubDir;
+
+  procedure AddFallbackHicolorSub(const Rel: string; ASize: Integer; AType: TIconDirType;
+    AIsApps: Boolean);
+  var
+    KB, SC: Integer;
+    CandDir: string;
+    FoundDirs: TStrArr;
+  begin
+    SetLength(FoundDirs, 0);
+    for KB := 0 to High(GIconBaseDirs) do
+    begin
+      CandDir := GIconBaseDirs[KB] + 'hicolor/' + Rel + '/';
+      if DirectoryExists(CandDir) then
+        AddUniqueStr(FoundDirs, CandDir);
+    end;
+    if Length(FoundDirs) = 0 then Exit;
+    SC := Length(GThemes[Result].SubDirs);
+    SetLength(GThemes[Result].SubDirs, SC + 1);
+    GThemes[Result].SubDirs[SC].RelPath := Rel;
+    GThemes[Result].SubDirs[SC].Size := ASize;
+    GThemes[Result].SubDirs[SC].Scale := 1;
+    GThemes[Result].SubDirs[SC].DirType := AType;
+    GThemes[Result].SubDirs[SC].MinSize := 1;
+    GThemes[Result].SubDirs[SC].MaxSize := 512;
+    GThemes[Result].SubDirs[SC].Threshold := 2;
+    GThemes[Result].SubDirs[SC].IsApps := AIsApps;
+    GThemes[Result].SubDirs[SC].IsSymbolic := False;
+    GThemes[Result].SubDirs[SC].FullDirs := FoundDirs;
+  end;
+
+begin
+  for I := 0 to High(GThemes) do
+    if GThemes[I].Name = ThemeName then
+    begin
+      Result := I;
+      Exit;
+    end;
+
+  Result := Length(GThemes);
+  SetLength(GThemes, Result + 1);
+  GThemes[Result].Name := ThemeName;
+  GThemes[Result].Loaded := True;
+  SetLength(GThemes[Result].Inherits, 0);
+  SetLength(GThemes[Result].SubDirs, 0);
+
+  IndexPath := '';
+  for B := 0 to High(GIconBaseDirs) do
+  begin
+    FullSub := GIconBaseDirs[B] + ThemeName + '/index.theme';
+    if IsRegularOrLinkFile(FullSub) then
+    begin
+      IndexPath := FullSub;
+      Break;
+    end;
+  end;
+
+  if IndexPath <> '' then
+  try
+    Ini := TMemIniFile.Create(IndexPath);
+    SeenDirs := TStringList.Create;
+    try
+      SeenDirs.Sorted := True;
+      SeenDirs.CaseSensitive := True;
+      SeenDirs.Duplicates := dupIgnore;
+
+      InhRaw := Ini.ReadString('Icon Theme', 'Inherits', '');
+      Parts := SplitDelimited(InhRaw, ',');
+      for I := 0 to High(Parts) do
+        if (Parts[I] <> '') and (Parts[I] <> ThemeName) then
+          AddUniqueStr(GThemes[Result].Inherits, Parts[I]);
+
+      DirsRaw := Ini.ReadString('Icon Theme', 'Directories', '');
+      ScaledRaw := Ini.ReadString('Icon Theme', 'ScaledDirectories', '');
+      if (DirsRaw <> '') and (ScaledRaw <> '') then
+        Combined := DirsRaw + ',' + ScaledRaw
+      else
+        Combined := DirsRaw + ScaledRaw;
+
+      Parts := SplitDelimited(Combined, ',');
+      for I := 0 to High(Parts) do
+      begin
+        RelPath := Trim(Parts[I]);
+        while (RelPath <> '') and (RelPath[1] = '/') do Delete(RelPath, 1, 1);
+        while (RelPath <> '') and (RelPath[Length(RelPath)] = '/') do Delete(RelPath, Length(RelPath), 1);
+        if RelPath = '' then Continue;
+        if SeenDirs.IndexOf(RelPath) >= 0 then Continue;
+        SeenDirs.Add(RelPath);
+
+        SetLength(Sub.FullDirs, 0);
+        for B := 0 to High(GIconBaseDirs) do
+        begin
+          FullSub := GIconBaseDirs[B] + ThemeName + '/' + RelPath + '/';
+          if DirectoryExists(FullSub) then
+            AddUniqueStr(Sub.FullDirs, FullSub);
+        end;
+        if Length(Sub.FullDirs) = 0 then Continue;
+
+        Sub.RelPath := RelPath;
+        Sub.Size := Ini.ReadInteger(RelPath, 'Size', 0);
+        Sub.Scale := Ini.ReadInteger(RelPath, 'Scale', 1);
+        if Sub.Scale <= 0 then Sub.Scale := 1;
+
+        TypeStr := LowerCase(Trim(Ini.ReadString(RelPath, 'Type', 'Threshold')));
+        if TypeStr = 'fixed' then
+          Sub.DirType := idtFixed
+        else if TypeStr = 'scaled' then
+          Sub.DirType := idtScaled
+        else
+          Sub.DirType := idtThreshold;
+
+        Sub.MinSize := Ini.ReadInteger(RelPath, 'MinSize', Sub.Size);
+        Sub.MaxSize := Ini.ReadInteger(RelPath, 'MaxSize', Sub.Size);
+        Sub.Threshold := Ini.ReadInteger(RelPath, 'Threshold', 2);
+
+        Ctx := LowerCase(Trim(Ini.ReadString(RelPath, 'Context', '')));
+        Sub.IsApps := (Ctx = 'applications') or (Pos('apps', LowerCase(RelPath)) > 0);
+        Sub.IsSymbolic := (Pos('symbolic', LowerCase(RelPath)) > 0) or (Pos('symbolic', Ctx) > 0);
+
+        SubCnt := Length(GThemes[Result].SubDirs);
+        SetLength(GThemes[Result].SubDirs, SubCnt + 1);
+        GThemes[Result].SubDirs[SubCnt] := Sub;
+      end;
+    finally
+      SeenDirs.Free;
+      Ini.Free;
+    end;
+  except
+  end;
+
+  if (ThemeName = 'hicolor') and (Length(GThemes[Result].SubDirs) = 0) then
+  begin
+    AddFallbackHicolorSub('48x48/apps', 48, idtThreshold, True);
+    AddFallbackHicolorSub('scalable/apps', 128, idtScaled, True);
+    AddFallbackHicolorSub('64x64/apps', 64, idtThreshold, True);
+    AddFallbackHicolorSub('128x128/apps', 128, idtThreshold, True);
+    AddFallbackHicolorSub('256x256/apps', 256, idtThreshold, True);
+    AddFallbackHicolorSub('32x32/apps', 32, idtThreshold, True);
+    AddFallbackHicolorSub('24x24/apps', 24, idtThreshold, True);
+    AddFallbackHicolorSub('16x16/apps', 16, idtThreshold, True);
+  end;
+  N := Length(GThemes[Result].SubDirs);
+  if N < 0 then Exit;
+end;
+
+function DirSizeDistance(const D: TIconSubDir; TargetSize: Integer): Integer;
+begin
+  case D.DirType of
+    idtFixed:
+      Result := Abs(D.Size - TargetSize);
+    idtScaled:
+      begin
+        if TargetSize < D.MinSize then
+          Result := D.MinSize - TargetSize
+        else if TargetSize > D.MaxSize then
+          Result := TargetSize - D.MaxSize
+        else
+          Result := 0;
+      end;
+    idtThreshold:
+      begin
+        if TargetSize < (D.Size - D.Threshold) then
+          Result := (D.Size - D.Threshold) - TargetSize
+        else if TargetSize > (D.Size + D.Threshold) then
+          Result := TargetSize - (D.Size + D.Threshold)
+        else
+          Result := 0;
+      end;
+  else
+    Result := 5000;
+  end;
+end;
+
+function FindIconInTheme(ThemeIdx: Integer; const IconName: string;
+  TargetSize: Integer; AllowSymbolic: Boolean): string;
+const
+  NormExts: array[0..3] of string = ('.png', '.svg', '.svgz', '.xpm');
+  SymExts: array[0..4] of string = ('.png', '.svg', '.svgz', '.xpm', '.symbolic.png');
+var
+  I, B, E, Score, BestScore, MaxE: Integer;
+  Candidate, Ext: string;
+  D: TIconSubDir;
+  FoundHere: Boolean;
+begin
+  Result := '';
+  BestScore := MaxInt;
+  if AllowSymbolic then MaxE := High(SymExts) else MaxE := High(NormExts);
+
+  for I := 0 to High(GThemes[ThemeIdx].SubDirs) do
+  begin
+    D := GThemes[ThemeIdx].SubDirs[I];
+    if (not AllowSymbolic) and D.IsSymbolic then Continue;
+
+    Score := DirSizeDistance(D, TargetSize) * 10;
+    if D.DirType = idtScaled then Inc(Score, 1);
+    if D.Scale > 1 then Inc(Score, 5);
+    if (D.Size <= 0) and (D.DirType <> idtScaled) then Inc(Score, 5000);
+    if (D.Size > 0) and (D.Size < 24) and (D.DirType <> idtScaled) then Inc(Score, 2000);
+    if not D.IsApps then Inc(Score, 5000);
+    if D.IsSymbolic then Inc(Score, 20000);
+
+    if Score >= BestScore then Continue;
+
+       for B := 0 to High(D.FullDirs) do
+    begin
+      FoundHere := False;
+      for E := 0 to MaxE do
+      begin
+        if AllowSymbolic then Ext := SymExts[E] else Ext := NormExts[E];
+        Candidate := D.FullDirs[B] + IconName + Ext;
+        if IsRegularOrLinkFile(Candidate) then
+        begin
+          Result := Candidate;
+          BestScore := Score;
+          if BestScore = 0 then Exit;
+          FoundHere := True;
+          Break;
+        end;
+       end;
+      if FoundHere then Break;
+    end;
+  end;
+end;
+
+function LookupIconInThemeTree(const ThemeName, IconName: string;
+  TargetSize: Integer; AllowSymbolic: Boolean; Visited: TStringList): string;
+var
+  TIdx, I: Integer;
+  InhCopy: TStrArr;
+begin
+  Result := '';
+  if (ThemeName = '') or (Visited.IndexOf(ThemeName) >= 0) then Exit;
+  Visited.Add(ThemeName);
+
+  TIdx := LoadThemeInfo(ThemeName);
+  if TIdx < 0 then Exit;
+
+  if Length(GThemes[TIdx].SubDirs) > 0 then
+  begin
+    Result := FindIconInTheme(TIdx, IconName, TargetSize, AllowSymbolic);
+    if Result <> '' then Exit;
+  end;
+
+  SetLength(InhCopy, Length(GThemes[TIdx].Inherits));
+  for I := 0 to High(GThemes[TIdx].Inherits) do
+    InhCopy[I] := GThemes[TIdx].Inherits[I];
+
+  for I := 0 to High(InhCopy) do
+  begin
+    Result := LookupIconInThemeTree(InhCopy[I], IconName, TargetSize, AllowSymbolic, Visited);
+    if Result <> '' then Exit;
+  end;
+end;
+
+function FindIconInPixmaps(const IconName: string): string;
+const
+  Exts: array[0..3] of string = ('.png', '.svg', '.svgz', '.xpm');
+var
+  I, E: Integer;
+  Cand: string;
+begin
+  Result := '';
+  for I := 0 to High(GPixmapDirs) do
+    for E := Low(Exts) to High(Exts) do
+    begin
+      Cand := GPixmapDirs[I] + IconName + Exts[E];
+      if IsRegularOrLinkFile(Cand) then
+      begin
+        Result := Cand;
+        Exit;
+      end;
+    end;
+end;
+
+function ResolveFreedesktopIcon(const BareName: string; TargetSize: Integer): string;
+var
+  Visited: TStringList;
+  I: Integer;
+  LowName, SymName: string;
+begin
+  Result := '';
+  if BareName = '' then Exit;
+  InitIconSystem;
+
+  Visited := TStringList.Create;
+  try
+    Visited.Sorted := True;
+    Visited.CaseSensitive := True;
+    Visited.Duplicates := dupIgnore;
+
+    // Pasada 1: temas activos/heredados -> default -> hicolor -> pixmaps
+    for I := 0 to High(GPriorityThemes) do
+    begin
+      Result := LookupIconInThemeTree(GPriorityThemes[I], BareName, TargetSize, False, Visited);
+      if Result <> '' then Exit;
+    end;
+
+    Result := FindIconInPixmaps(BareName);
+    if Result <> '' then Exit;
+
+    // Pasada 2: resto de temas instalados en el sistema (sin símbolos)
+    for I := 0 to High(GAllInstalledThemes) do
+    begin
+      Result := LookupIconInThemeTree(GAllInstalledThemes[I], BareName, TargetSize, False, Visited);
+      if Result <> '' then Exit;
+    end;
+
+    // Pasada 3a: variante en minúsculas (por diferencias de mayúsculas en .desktop)
+    LowName := LowerCase(BareName);
+    if LowName <> BareName then
+    begin
+      Visited.Clear;
+      for I := 0 to High(GPriorityThemes) do
+      begin
+        Result := LookupIconInThemeTree(GPriorityThemes[I], LowName, TargetSize, False, Visited);
+        if Result <> '' then Exit;
+      end;
+      Result := FindIconInPixmaps(LowName);
+      if Result <> '' then Exit;
+      for I := 0 to High(GAllInstalledThemes) do
+      begin
+        Result := LookupIconInThemeTree(GAllInstalledThemes[I], LowName, TargetSize, False, Visited);
+        if Result <> '' then Exit;
+      end;
+    end;
+
+    // Pasada 3b: iconos simbólicos (-symbolic.svg / .symbolic.png) como último recurso
+    Visited.Clear;
+    SymName := BareName + '-symbolic';
+    for I := 0 to High(GPriorityThemes) do
+    begin
+      Result := LookupIconInThemeTree(GPriorityThemes[I], SymName, TargetSize, True, Visited);
+      if Result <> '' then Exit;
+    end;
+
+    Visited.Clear;
+    for I := 0 to High(GPriorityThemes) do
+    begin
+      Result := LookupIconInThemeTree(GPriorityThemes[I], BareName, TargetSize, True, Visited);
+      if Result <> '' then Exit;
+    end;
+  finally
+    Visited.Free;
+  end;
+end;
+
 
 function GetConfigFilePath: string;
 begin
@@ -399,7 +1164,8 @@ var
   WantQuit: Boolean;
 begin
   WantQuit := (LowerCase(Trim(ParamStr(1))) = '--quit');
-  PidFile := '/tmp/scralia_' + GetEnvironmentVariable('USER') + '.pid';
+  PidFile := GetPidFilePath;
+
 
   if FileExists(PidFile) then
   begin
@@ -449,7 +1215,8 @@ var
   PidFile: string;
   SL: TStringList;
 begin
-  PidFile := '/tmp/scralia_' + GetEnvironmentVariable('USER') + '.pid';
+  FreeAndNil(GIconPathCache);
+  PidFile := GetPidFilePath;
   if FileExists(PidFile) then
   begin
     SL := TStringList.Create;
@@ -466,6 +1233,7 @@ begin
   end;
   inherited Destroy;
 end;
+
 
 procedure TForm1.CreateWnd;
 begin
@@ -523,6 +1291,8 @@ constructor TForm1.Create(AOwner: TComponent);
 var
   Ini: TIniFile;
   SavedUser: string;
+  AppDirs: TStrArr;
+  I: Integer;
 begin
   EnsureSingleInstance;
   inherited Create(AOwner);
@@ -554,14 +1324,23 @@ begin
     MenuPosition := Ini.ReadInteger('Appearance', 'Position', 0);
     ShowMostUsed := Ini.ReadBool('Appearance', 'ShowMostUsed', False);
 
-    ScanDesktopFolder('/usr/share/applications/', Ini);
-    ScanDesktopFolder(IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME')) +
-      '.local/share/applications/', Ini);
+        AppDirs := GetDesktopAppDirs;
+    GSeenDesktopIds := TStringList.Create;
+    GSeenDesktopIds.Sorted := True;
+    GSeenDesktopIds.CaseSensitive := True;
+    GSeenDesktopIds.Duplicates := dupIgnore;
+    try
+      for I := 0 to High(AppDirs) do
+        ScanDesktopFolder(AppDirs[I], Ini);
+    finally
+      FreeAndNil(GSeenDesktopIds);
+    end;
   finally
     Ini.Free;
   end;
 
   if (ViewMode < 0) or (ViewMode > 2) then ViewMode := 0;
+
   if (MenuPosition < 0) or (MenuPosition > 2) then MenuPosition := 0;
   if (MenuHeightPct < 1) or (MenuHeightPct > 100) then MenuHeightPct := 100;
   if (MenuWidthPct < 1) or (MenuWidthPct > 100) then MenuWidthPct := 50;
@@ -1115,34 +1894,84 @@ end;
 
 procedure TForm1.ScanDesktopFolder(const Folder: string; Ini: TIniFile);
 var
-  SR: TSearchRec;
-begin
-  if not DirectoryExists(Folder) then Exit;
-  if FindFirst(Folder + '*.desktop', faAnyFile, SR) = 0 then
+  RootDir: string;
+
+  procedure ScanRec(const RelDir: string; Depth: Integer);
+  var
+    SR: TSearchRec;
+    CurrDir, FullPath, DeskId, NextRel: string;
   begin
-    repeat
-      if (SR.Attr and faDirectory) = 0 then
-        ParseDesktopFile(Folder + SR.Name, Ini);
-    until FindNext(SR) <> 0;
-    FindClose(SR);
+    if Depth > 3 then Exit;
+    CurrDir := RootDir + RelDir;
+    if not DirectoryExists(CurrDir) then Exit;
+
+    if FindFirst(CurrDir + '*', faAnyFile, SR) = 0 then
+    try
+      repeat
+        if (SR.Name = '.') or (SR.Name = '..') then Continue;
+        FullPath := CurrDir + SR.Name;
+
+        if (SR.Attr and faDirectory) <> 0 then
+        begin
+          if RelDir = '' then
+            NextRel := SR.Name + '/'
+          else
+            NextRel := RelDir + SR.Name + '/';
+          ScanRec(NextRel, Depth + 1);
+        end
+        else if (LowerCase(ExtractFileExt(SR.Name)) = '.desktop') and
+                IsRegularOrLinkFile(FullPath) then
+        begin
+          if RelDir = '' then
+            DeskId := SR.Name
+          else
+            DeskId := StringReplace(RelDir, '/', '-', [rfReplaceAll]) + SR.Name;
+
+          if GSeenDesktopIds <> nil then
+          begin
+            if GSeenDesktopIds.IndexOf(DeskId) >= 0 then Continue;
+            GSeenDesktopIds.Add(DeskId);
+          end;
+
+          ParseDesktopFile(FullPath, Ini);
+        end;
+      until FindNext(SR) <> 0;
+    finally
+      FindClose(SR);
+    end;
   end;
+
+begin
+  RootDir := IncludeTrailingPathDelimiter(Folder);
+  if not DirectoryExists(RootDir) then Exit;
+  ScanRec('', 0);
 end;
 
 procedure TForm1.ParseDesktopFile(const FilePath: string; Ini: TIniFile);
 var
   SL: TStringList;
-  I, EqPos, N: Integer;
+  I, EqPos, N, NamePriority: Integer;
   Line, Section, Key, Val: string;
-  AppName, AppExec, AppIcon, CustomIconPath, AppKey: string;
+  AppName, AppExec, AppIcon, AppType, CustomIconPath, AppKey: string;
   NoDisp: Boolean;
 begin
+  if not IsRegularOrLinkFile(FilePath) then Exit;
+  InitUserLocale;
+
   SL := TStringList.Create;
   try
-    SL.LoadFromFile(FilePath);
+    try
+      SL.LoadFromFile(FilePath);
+    except
+      Exit;
+    end;
+
     Section := '';
     AppName := '';
+    NamePriority := 0;
     AppExec := '';
     AppIcon := '';
+    AppType := '';
     NoDisp := False;
 
     for I := 0 to SL.Count - 1 do
@@ -1164,13 +1993,31 @@ begin
       Key := Trim(Copy(Line, 1, EqPos - 1));
       Val := Trim(Copy(Line, EqPos + 1, MaxInt));
 
-      if (Key = 'Name') and (AppName = '') then AppName := Val
-      else if Key = 'Name[es]' then AppName := Val
+      if (Key = 'Name') and (NamePriority < 1) then
+      begin
+        AppName := Val;
+        NamePriority := 1;
+      end
+      else if (GUserLocaleLang <> '') and (Key = 'Name[' + GUserLocaleLang + ']') and
+              (NamePriority < 2) then
+      begin
+        AppName := Val;
+        NamePriority := 2;
+      end
+      else if (GUserLocaleFull <> '') and (Key = 'Name[' + GUserLocaleFull + ']') and
+              (NamePriority < 3) then
+      begin
+        AppName := Val;
+        NamePriority := 3;
+      end
+      else if Key = 'Type' then AppType := LowerCase(Val)
       else if Key = 'Exec' then AppExec := Val
       else if Key = 'Icon' then AppIcon := Val
       else if (Key = 'NoDisplay') and (LowerCase(Val) = 'true') then NoDisp := True
       else if (Key = 'Hidden') and (LowerCase(Val) = 'true') then NoDisp := True;
     end;
+
+    if (AppType <> '') and (AppType <> 'application') then Exit;
 
     if (not NoDisp) and (AppName <> '') and (AppExec <> '') then
     begin
@@ -1186,7 +2033,7 @@ begin
       CustomIconPath := Ini.ReadString('CustomIcons', AppKey, '');
       AllApps[N].LaunchCount := Ini.ReadInteger('MostUsed', AppKey, 0);
 
-      if (CustomIconPath <> '') and FileExists(CustomIconPath) then
+      if (CustomIconPath <> '') and IsRegularOrLinkFile(CustomIconPath) then
         AllApps[N].IconName := CustomIconPath
       else
         AllApps[N].IconName := AppIcon;
@@ -1196,6 +2043,7 @@ begin
   end;
 end;
 
+
 procedure TForm1.EnsureAppIcon(AppIdx: Integer);
 begin
   if (AppIdx < 0) or (AppIdx > High(AllApps)) then Exit;
@@ -1204,58 +2052,322 @@ begin
   AllApps[AppIdx].Icon := LoadAppIcon(AllApps[AppIdx].IconName);
 end;
 
-function TForm1.LoadAppIcon(const IconName: string): TGraphic;
-const
-  Dirs: array[0..4] of string = (
-    '/usr/share/pixmaps/',
-    '/usr/share/icons/hicolor/48x48/apps/',
-    '/usr/share/icons/hicolor/32x32/apps/',
-    '/usr/share/icons/hicolor/64x64/apps/',
-    '/usr/share/icons/Papirus/32x32/apps/'
-  );
-  Exts: array[0..1] of string = ('.png', '.xpm');
+{$IFDEF LCLGTK2}
+function PixbufToGraphic(Pixbuf: PGdkPixbuf): TGraphic;
 var
-  D, E: Integer;
-  Candidate: string;
-  Pic: TPicture;
+  W, H, OutW, OutH, Channels, RowStride: Integer;
+  X, Y, SX, SY, X0, X1, Y0, Y1, Cnt: Integer;
+  Pixels, RowPtr, P: PByte;
+  R, G, B, A: Word;
+  PR, PG, PB, PA, SumR, SumG, SumB, SumA: Int64;
+  HasAlpha: Boolean;
+  IntfImg: TLazIntfImage;
+  Col: TFPColor;
+  Png: TPortableNetworkGraphic;
 begin
   Result := nil;
-  if IconName = '' then Exit;
+  if Pixbuf = nil then Exit;
 
-  Candidate := '';
-  if FileExists(IconName) then
-    Candidate := IconName
-  else
-    for D := Low(Dirs) to High(Dirs) do
-    begin
-      for E := Low(Exts) to High(Exts) do
-        if FileExists(Dirs[D] + IconName + Exts[E]) then
-        begin
-          Candidate := Dirs[D] + IconName + Exts[E];
-          Break;
-        end;
-      if Candidate <> '' then Break;
-    end;
+  W := gdk_pixbuf_get_width(Pixbuf);
+  H := gdk_pixbuf_get_height(Pixbuf);
+  if (W <= 0) or (H <= 0) then Exit;
 
-  if Candidate <> '' then
+  Channels := gdk_pixbuf_get_n_channels(Pixbuf);
+  if Channels < 3 then Exit;
+
+  RowStride := gdk_pixbuf_get_rowstride(Pixbuf);
+  Pixels := PByte(gdk_pixbuf_get_pixels(Pixbuf));
+  if Pixels = nil then Exit;
+
+  HasAlpha := gdk_pixbuf_get_has_alpha(Pixbuf) and (Channels >= 4);
+
+  if (W > 96) or (H > 96) then
   begin
-    Pic := TPicture.Create;
-    try
-      try
-        Pic.LoadFromFile(Candidate);
-        if (Pic.Graphic <> nil) and (not Pic.Graphic.Empty) then
-        begin
-          Result := TGraphic(Pic.Graphic.ClassType.Create);
-          Result.Assign(Pic.Graphic);
-        end;
-      except
-        Result := nil;
-      end;
-    finally
-      Pic.Free;
+    if W >= H then
+    begin
+      OutW := 64;
+      OutH := Round(64 * (H / W));
+    end
+    else
+    begin
+      OutH := 64;
+      OutW := Round(64 * (W / H));
     end;
+    if OutW < 1 then OutW := 1;
+    if OutH < 1 then OutH := 1;
+  end
+  else
+  begin
+    OutW := W;
+    OutH := H;
+  end;
+
+  IntfImg := TLazIntfImage.Create(0, 0, [riqfRGB, riqfAlpha]);
+  try
+    IntfImg.SetSize(OutW, OutH);
+    if (OutW = W) and (OutH = H) then
+    begin
+      for Y := 0 to H - 1 do
+      begin
+        RowPtr := Pixels;
+        Inc(RowPtr, Y * RowStride);
+        for X := 0 to W - 1 do
+        begin
+          P := RowPtr;
+          Inc(P, X * Channels);
+          R := P^; Inc(P);
+          G := P^; Inc(P);
+          B := P^;
+          if HasAlpha then begin Inc(P); A := P^; end else A := 255;
+
+          Col.Red := R or (R shl 8);
+          Col.Green := G or (G shl 8);
+          Col.Blue := B or (B shl 8);
+          Col.Alpha := A or (A shl 8);
+          IntfImg.Colors[X, Y] := Col;
+        end;
+      end;
+    end
+    else
+    begin
+      for Y := 0 to OutH - 1 do
+      begin
+        Y0 := (Y * H) div OutH;
+        Y1 := ((Y + 1) * H) div OutH;
+        if Y1 <= Y0 then Y1 := Y0 + 1;
+        if Y1 > H then Y1 := H;
+
+        for X := 0 to OutW - 1 do
+        begin
+          X0 := (X * W) div OutW;
+          X1 := ((X + 1) * W) div OutW;
+          if X1 <= X0 then X1 := X0 + 1;
+          if X1 > W then X1 := W;
+
+          SumR := 0; SumG := 0; SumB := 0; SumA := 0; Cnt := 0;
+          for SY := Y0 to Y1 - 1 do
+          begin
+            RowPtr := Pixels;
+            Inc(RowPtr, SY * RowStride);
+            for SX := X0 to X1 - 1 do
+            begin
+              P := RowPtr;
+              Inc(P, SX * Channels);
+              PR := P^; Inc(P);
+              PG := P^; Inc(P);
+              PB := P^;
+              if HasAlpha then begin Inc(P); PA := P^; end else PA := 255;
+              Inc(SumA, PA);
+              Inc(SumR, PR * PA);
+              Inc(SumG, PG * PA);
+              Inc(SumB, PB * PA);
+              Inc(Cnt);
+            end;
+          end;
+
+          if (Cnt > 0) and (SumA > 0) then
+          begin
+            A := Word(SumA div Cnt);
+            R := Word(SumR div SumA);
+            G := Word(SumG div SumA);
+            B := Word(SumB div SumA);
+          end
+          else
+          begin
+            A := 0; R := 0; G := 0; B := 0;
+          end;
+
+          Col.Red := R or (R shl 8);
+          Col.Green := G or (G shl 8);
+          Col.Blue := B or (B shl 8);
+          Col.Alpha := A or (A shl 8);
+          IntfImg.Colors[X, Y] := Col;
+        end;
+      end;
+    end;
+
+    Png := TPortableNetworkGraphic.Create;
+    Png.PixelFormat := pf32bit;
+    Png.LoadFromIntfImage(IntfImg);
+    Result := Png;
+  finally
+    IntfImg.Free;
   end;
 end;
+{$ENDIF}
+
+function LoadImageFile(const FilePath: string): TGraphic;
+var
+  Pic: TPicture;
+  LowPath, Ext: string;
+  PreferPixbuf: Boolean;
+  {$IFDEF LCLGTK2}
+  Pixbuf: PGdkPixbuf;
+  Err: PGError;
+  {$ENDIF}
+begin
+  Result := nil;
+  if not IsRegularOrLinkFile(FilePath) then Exit;
+
+  LowPath := LowerCase(FilePath);
+  Ext := ExtractFileExt(LowPath);
+  PreferPixbuf := (Ext = '.svg') or (Ext = '.svgz') or
+                  ((Length(LowPath) > 7) and (Copy(LowPath, Length(LowPath) - 6, 7) = '.svg.gz')) or
+                  (Ext = '.webp') or (Ext = '.avif') or (Ext = '.heic') or (Ext = '.heif') or
+                  (Ext = '.icns') or (Ext = '.gif') or (Ext = '.xbm') or (Ext = '.tga');
+
+  {$IFDEF LCLGTK2}
+  if PreferPixbuf then
+  begin
+    Err := nil;
+    Pixbuf := gdk_pixbuf_new_from_file(PChar(FilePath), @Err);
+    if Err <> nil then g_error_free(Err);
+    if Pixbuf <> nil then
+    try
+      Result := PixbufToGraphic(Pixbuf);
+    finally
+      g_object_unref(Pixbuf);
+    end;
+    Exit;
+  end;
+  {$ENDIF}
+
+  Pic := TPicture.Create;
+  try
+    try
+      Pic.LoadFromFile(FilePath);
+      if (Pic.Graphic <> nil) and (not Pic.Graphic.Empty) then
+      begin
+        Result := TGraphic(Pic.Graphic.ClassType.Create);
+        Result.Assign(Pic.Graphic);
+      end;
+    except
+      Result := nil;
+    end;
+  finally
+    Pic.Free;
+  end;
+
+  // Respaldo con gdk-pixbuf si TPicture falla (PNG/XPM/ICO raros o formatos extra)
+  {$IFDEF LCLGTK2}
+  if Result = nil then
+  begin
+    Err := nil;
+    Pixbuf := gdk_pixbuf_new_from_file(PChar(FilePath), @Err);
+    if Err <> nil then g_error_free(Err);
+    if Pixbuf <> nil then
+    try
+      Result := PixbufToGraphic(Pixbuf);
+    finally
+      g_object_unref(Pixbuf);
+    end;
+  end;
+  {$ENDIF}
+end;
+
+function TForm1.LoadAppIcon(const IconName: string): TGraphic;
+var
+  CleanName, BareName, CacheDir, CachePath, ResolvedPath, CacheKey: string;
+  {$IFDEF LCLGTK2}
+  Theme: PGtkIconTheme;
+  Pixbuf: PGdkPixbuf;
+  Err: PGError;
+  {$ENDIF}
+begin
+  Result := nil;
+  CleanName := StripQuotes(IconName);
+  if CleanName = '' then Exit;
+
+  // 1) Ruta directa (por ejemplo, icono personalizado)
+  if IsRegularOrLinkFile(CleanName) then
+  begin
+    Result := LoadImageFile(CleanName);
+    Exit;
+  end;
+
+  InitIconSystem;
+  BareName := StripKnownIconExt(CleanName);
+
+  CacheDir := GetConfigDir + 'icon_cache/' + GActiveThemeKey + '/';
+  ForceDirectories(CacheDir);
+  CachePath := CacheDir + MakeCacheFileName(BareName) + '.png';
+
+  // 2) Caché en disco separada por tema
+  if IsRegularOrLinkFile(CachePath) then
+  begin
+    Result := LoadImageFile(CachePath);
+    if Result <> nil then Exit;
+  end;
+
+  // 3) Caché en memoria (evita reescanear si ocultas y vuelves a abrir Scralia)
+  if GIconPathCache <> nil then
+  begin
+    CacheKey := GIconPathCache.Values[BareName];
+    if CacheKey = '__MISS__' then Exit;
+    if (CacheKey <> '') and IsRegularOrLinkFile(CacheKey) then
+    begin
+      Result := LoadImageFile(CacheKey);
+      if Result <> nil then
+      begin
+        try
+          if Result is TPortableNetworkGraphic then
+            Result.SaveToFile(CachePath);
+        except
+        end;
+        Exit;
+      end;
+    end;
+  end;
+
+  // 4) Tema nativo de iconos de GTK2 (usa XSettings en tiempo real)
+  {$IFDEF LCLGTK2}
+  Theme := gtk_icon_theme_get_default();
+  if Theme <> nil then
+  begin
+    Err := nil;
+    Pixbuf := gtk_icon_theme_load_icon(Theme, PChar(BareName), 48,
+      GTK_ICON_LOOKUP_USE_BUILTIN, @Err);
+    if Err <> nil then g_error_free(Err);
+    if Pixbuf <> nil then
+    try
+      Result := PixbufToGraphic(Pixbuf);
+      if Result <> nil then
+      begin
+        try
+          if Result is TPortableNetworkGraphic then
+            Result.SaveToFile(CachePath);
+        except
+        end;
+        Exit;
+      end;
+    finally
+      g_object_unref(Pixbuf);
+    end;
+  end;
+  {$ENDIF}
+
+  // 5) Resolución completa Freedesktop en Pascal puro (index.theme + herencia + Flatpak + pixmaps)
+  ResolvedPath := ResolveFreedesktopIcon(BareName, 48);
+  if ResolvedPath <> '' then
+  begin
+    if GIconPathCache <> nil then
+      GIconPathCache.Values[BareName] := ResolvedPath;
+    Result := LoadImageFile(ResolvedPath);
+    if Result <> nil then
+    begin
+      try
+        if Result is TPortableNetworkGraphic then
+          Result.SaveToFile(CachePath);
+      except
+      end;
+    end;
+  end
+  else if GIconPathCache <> nil then
+    GIconPathCache.Values[BareName] := '__MISS__';
+end;
+
+
+
 
 function TForm1.CleanExec(const RawExec: string): string;
 const
@@ -1263,11 +2375,13 @@ const
 var
   I: Integer;
 begin
-  Result := RawExec;
+  Result := StringReplace(RawExec, '%%', #1, [rfReplaceAll]);
   for I := Low(Codes) to High(Codes) do
     Result := StringReplace(Result, Codes[I], '', [rfReplaceAll]);
+  Result := StringReplace(Result, #1, '%', [rfReplaceAll]);
   Result := Trim(Result);
 end;
+
 
 { Sección "Most Used" }
 
@@ -2241,7 +3355,7 @@ begin
   Dlg := TOpenDialog.Create(Self);
   try
     Dlg.Title := 'Select Icon for ' + AllApps[AppIdx].Name;
-    Dlg.Filter := 'Icons (*.png;*.xpm;*.ico;*.bmp;*.jpg;*.jpeg)|*.png;*.xpm;*.ico;*.bmp;*.jpg;*.jpeg|All files (*.*)|*.*';
+    Dlg.Filter := 'Icons (*.png;*.svg;*.svgz;*.webp;*.xpm;*.ico;*.bmp;*.jpg;*.jpeg)|*.png;*.svg;*.svgz;*.webp;*.xpm;*.ico;*.bmp;*.jpg;*.jpeg|All files (*.*)|*.*';
     if DirectoryExists('/usr/share/icons') then
       Dlg.InitialDir := '/usr/share/icons'
     else if DirectoryExists('/usr/share/pixmaps') then
@@ -3678,6 +4792,7 @@ begin
   TextY := ARect.Top + ((ARect.Bottom - ARect.Top - FileListBox.Canvas.TextHeight(DisplayTxt)) div 2);
   FileListBox.Canvas.TextOut(ARect.Left + 6, TextY, DisplayTxt);
 end;
+
 
 end.
 
